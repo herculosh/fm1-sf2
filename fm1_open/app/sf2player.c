@@ -142,7 +142,7 @@ static const uint8_t font[36][5] = {
     {0x3f, 0x40, 0x40, 0x40, 0x3f}, {0x1f, 0x20, 0x40, 0x20, 0x1f}, {0x3f, 0x40, 0x38, 0x40, 0x3f},
     {0x63, 0x14, 0x08, 0x14, 0x63}, {0x07, 0x08, 0x70, 0x08, 0x07}, {0x61, 0x51, 0x49, 0x45, 0x43}};
 static const uint8_t punctuation[][6] = {
-    {'-', 8, 8, 8, 8, 8}, {'/', 0x60, 0x18, 6, 1, 0}, {'+', 8, 8, 0x3e, 8, 8}, {'%', 0x63, 0x13, 8, 0x64, 0x63},
+    {'-', 8, 8, 8, 8, 8}, {'>', 0x41, 0x22, 0x14, 8, 0}, {'/', 0x60, 0x18, 6, 1, 0}, {'+', 8, 8, 0x3e, 8, 8}, {'%', 0x63, 0x13, 8, 0x64, 0x63},
     {'.', 0, 0x60, 0x60, 0, 0}, {':', 0, 0x36, 0x36, 0, 0}, {'#', 0x14, 0x7f, 0x14, 0x7f, 0x14}, {'(', 0, 0x1c, 0x22, 0x41, 0},
     {')', 0, 0x41, 0x22, 0x1c, 0}, {'_', 0x40, 0x40, 0x40, 0x40, 0x40}};
 enum { WHITE = 0xffff, GREY = 0x8410, DIM = 0x4208, DARK_GREEN = 0x0300, YELLOW = 0xffe0, GREEN = 0x07e0, ORANGE = 0xfd20, CYAN = 0x07ff, BAR_BACK = 0x2104,
@@ -889,7 +889,7 @@ static void screen_update(void)
 #if FM1_MIDIPLAY
     song_line(13, 214);
 #endif
-    line_show(7, 228, "SEL SOUND  ALG KNOB PAGE  ARP  HOME", 1, GREY);
+    line_show(7, 228, "ALG PAGE  ARP  SEQ ROLL  GLO BACK", 1, GREY);
 }
 
 /* SELECT on the channel page: the next or previous program the bank has, from the channel's own or (while it follows the
@@ -926,6 +926,46 @@ static void synth_set(unsigned controller, unsigned value)
     fm1b_synth(controller, value);
     fm1_device_irq_restore(flags);
 }
+/* SEQ on the program page rolls the dice: a new sound out of the one that plays (on the ARPEGGIO page a new arpeggio).
+ * GLO swaps it with the one before. Each knob stays in a range that remains playable: CUBED ones move far only now and then. */
+#define ROLLS 20U
+#define ROLLS_SOUND 17U
+static const struct { uint8_t controller, middle, down, up, cubed; } rolls[ROLLS] = {
+    {23, 0, 0, 127, 0}, {74, 64, 32, 25, 0}, {73, 64, 30, 40, 1}, {72, 64, 25, 45, 1}, {71, 64, 10, 50, 0}, {24, 0, 0, 90, 1},
+    {21, 64, 45, 45, 0}, {76, 64, 40, 50, 0}, {20, 64, 10, 55, 0}, {22, 0, 0, 80, 1}, {85, 64, 0, 50, 0}, {86, 64, 20, 50, 1},
+    {77, 0, 0, 20, 1}, {87, 64, 14, 14, 1}, {89, 0, 0, 80, 1}, {90, 0, 0, 90, 1}, {75, 0, 0, 100, 1},
+    {26, 0, 0, 127, 0}, {28, 0, 0, 127, 0}, {29, 0, 0, 127, 0}};
+static uint8_t rolls_kept[ROLLS], rolls_ready;
+static void rolls_swap(void)
+{
+    for (unsigned i = 0; rolls_ready && i < ROLLS; ++i) {
+        const unsigned now = fm1b_synth_value(rolls[i].controller);
+        if (now != rolls_kept[i]) synth_set(rolls[i].controller, rolls_kept[i]);
+        rolls_kept[i] = (uint8_t)now;
+    }
+}
+static void rolls_new(unsigned arpeggio)
+{
+    static uint32_t seed = 0x9e3779b9U;
+    int type = 0;
+    seed ^= fm1_millis() * 2654435761U;
+    for (unsigned i = 0; i < ROLLS; ++i) {
+        const unsigned controller = rolls[i].controller;
+        rolls_kept[i] = (uint8_t)fm1b_synth_value(controller);
+        if ((i >= ROLLS_SOUND) != arpeggio)
+            continue;
+        seed = seed * 1664525U + 1013904223U;
+        int u = (int)(seed >> 24) - 128;                      /* -128..127 */
+        if (rolls[i].cubed) u = u * u * u / 16384;
+        if (!rolls[i].down && rolls[i].cubed) u = u < 0 ? -u : u;
+        else if (!rolls[i].down) u = (u + 128) / 2;
+        int value = rolls[i].middle + u * (u < 0 ? rolls[i].down : rolls[i].up) / 127;
+        if (controller == 23U) type = value = value < 100 ? 0 : 64;   /* a band pass one time in five, no high pass: it left too little */
+        if (controller == 74U && type) value -= 36;           /* the band where the notes are */
+        synth_set(controller, (unsigned)(value < 0 ? 0 : value > 127 ? 127 : value));
+    }
+    rolls_ready = 1;
+}
 static uint32_t previous_keys, previous_buttons;
 static unsigned leds_shown = 0xffU;                       /* what the ARP and SEQ LEDs show (bit 0 mute, bit 1 solo); 0xff: unknown */
 static uint16_t sounding_rows[KEYS];                       /* per key: the rows (bit per channel) it started a note on, 0: the panel's */
@@ -948,6 +988,7 @@ void groove_screen_init(void)
     cursor = 0;
     armed = 0;
     memset(arm_midi, 0, sizeof arm_midi);
+    rolls_ready = 0;
     leds_shown = 0xffU;
     memset(shown, 0, sizeof shown);
     memset(shown_color, 0, sizeof shown_color);
@@ -1045,6 +1086,7 @@ void groove_screen_control(void)
                 if (fm1b_program(0, (unsigned)next) == 0) {
                     program = (unsigned)next;
                     synth_set(121U, 0U);                      /* a new sound starts as the bank has it */
+                    rolls_ready = 0;
                     break;
                 }
     }
@@ -1100,6 +1142,10 @@ void groove_screen_control(void)
         knob_page = (knob_page + 1U) % KNOB_PAGES;
     if (page == PAGE_PROGRAM && (pressed & (1U << BUTTON_ARP)))    /* ARP on the program page: off, on, hold */
         synth_set(25U, fm1b_arp(0) == 0U ? 64U : fm1b_arp(0) == 1U ? 127U : 0U);
+    if (page == PAGE_PROGRAM && (pressed & (1U << BUTTON_SEQ)))    /* SEQ on the program page: roll a new sound or arpeggio */
+        rolls_new(knob_page == 4U);
+    if (page == PAGE_PROGRAM && (pressed & (1U << BUTTON_GLO)))    /* GLO: the one before, and back */
+        rolls_swap();
     if (pressed & (1U << BUTTON_SAVE))                        /* SAVE: count the dropped notes from zero */
         fm1b_drops_reset();
     if (pressed & (1U << BUTTON_REC)) {                       /* REC: the info page, and back */
