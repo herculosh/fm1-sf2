@@ -748,17 +748,34 @@ static void channels_update(const struct fm1b_status *st)
     line_show(18, 228, "K1 CH SEL PRG ALG VOL K2 PAN K3/4 FX", 1, GREY);
 }
 
-/* The program page's KNOB1..KNOB4: attack, release, cutoff and resonance, or (EDIT switches) pan, reverb and chorus as before. */
-static unsigned effect_knobs;
-static const uint8_t synth_controller[4] = {73, 72, 74, 71};
-/* a synth knob as a signed offset in 4 characters: " +12", "  +0", " -64" */
-static char *put_knob(char *d, unsigned controller)
+/* The program page's knobs: KNOB1..KNOB4 have six pages, ALGORITHM (or EDIT) turns them. A controller of 0 is one of the effects': pan, reverb, chorus. */
+enum { KNOB_PAGES = 6, KNOB_BIPOLAR = 1, KNOB_TYPE, KNOB_PATTERN, KNOB_TEMPO, KNOB_RATE, KNOB_OCTAVES, KNOB_EFFECT };
+static unsigned knob_page;
+static const struct { char title[16]; struct { char label[4]; uint8_t controller, kind, click; } knob[4]; } knob_pages[KNOB_PAGES] = {
+    {"SYNTH", {{"ATK", 73, KNOB_BIPOLAR, 3}, {"REL", 72, KNOB_BIPOLAR, 3}, {"CUT", 74, KNOB_BIPOLAR, 3}, {"RES", 71, KNOB_BIPOLAR, 3}}},
+    {"SHAPE", {{"TYP", 23, KNOB_TYPE, 43}, {"DRV", 24, 0, 4}, {"FDC", 21, KNOB_BIPOLAR, 3}, {"SPD", 76, KNOB_BIPOLAR, 3}}},
+    {"MATRIX > CUTOFF", {{"ENV", 20, KNOB_BIPOLAR, 3}, {"LFO", 22, 0, 4}, {"VEL", 85, KNOB_BIPOLAR, 3}, {"KEY", 86, KNOB_BIPOLAR, 4}}},
+    {"MATRIX MORE", {{"L>P", 77, 0, 2}, {"E>P", 87, KNOB_BIPOLAR, 2}, {"L>R", 89, 0, 4}, {"L>V", 90, 0, 4}}},
+    {"ARPEGGIO", {{"PAT", 26, KNOB_PATTERN, 26}, {"BPM", 27, KNOB_TEMPO, 1}, {"DIV", 28, KNOB_RATE, 22}, {"OCT", 29, KNOB_OCTAVES, 32}}},
+    {"EFFECTS", {{"PLK", 75, 0, 4}, {"PAN", 0, KNOB_EFFECT, 4}, {"REV", 0, KNOB_EFFECT, 4}, {"CHO", 0, KNOB_EFFECT, 4}}}};
+static unsigned effect_value(unsigned which) { return which == 1 ? sf2fx_pan() : which == 2 ? sf2fx_reverb() : sf2fx_chorus(); }
+/* one knob as its label and 4 characters: "CUT +12" */
+static char *put_knob(char *d, unsigned which)
 {
-    int v = (int)fm1b_synth_value(controller) - 64, n = v < 0 ? -v : v;
+    static const char types[3][4] = {"LOW", "BND", "HI "}, patterns[5][4] = {"UP ", "DWN", "U+D", "RND", "CHD"};
+    const unsigned kind = knob_pages[knob_page].knob[which].kind, controller = knob_pages[knob_page].knob[which].controller;
+    int v = kind == KNOB_EFFECT ? (int)effect_value(which) : (int)fm1b_synth_value(controller);
+    d = put_text(d, knob_pages[knob_page].knob[which].label);
     *d++ = ' ';
-    if (n < 10) *d++ = ' ';
-    *d++ = v < 0 ? '-' : '+';
-    return put_number(d, n, 0);
+    if (kind == KNOB_TYPE) return put_text(d, types[v < 43 ? 0 : v < 86 ? 1 : 2]);
+    if (kind == KNOB_PATTERN) return put_text(d, patterns[fm1b_arp(1)]);
+    if (kind >= KNOB_TEMPO && kind <= KNOB_OCTAVES) return put_number(d, (int32_t)fm1b_arp(2U + kind - KNOB_TEMPO), 3);
+    if (kind == KNOB_BIPOLAR || (kind == KNOB_EFFECT && which == 1)) {
+        v -= 64;
+        *d++ = v < 0 ? '-' : v ? '+' : ' ';
+        return put_number(d, v < 0 ? -v : v, 2);
+    }
+    return put_number(d, v, 3);
 }
 
 static void screen_update(void)
@@ -802,43 +819,22 @@ static void screen_update(void)
         *d = 0;
         line_show(1, 30, line, 2, YELLOW);
 
-        d = put_text(line, "KEYS ");
-        d = put_note(d, st.lo);
-        *d++ = '-';
-        d = put_note(d, st.hi);
-        d = put_text(d, "   ROOT ");
-        d = put_note(d, st.root);
-        if (st.fine) {
-            *d++ = ' ';
-            d = put_number(d, st.fine, 0);
-            d = put_text(d, "C");
-        }
-        *d = 0;
-        line_show(2, 62, line, 1, CYAN);
-
-        d = put_text(line, "ENV A ");
-        d = put_number(d, st.attack_ms, 0);
-        d = put_text(d, "MS  H ");
-        d = put_number(d, st.hold_ms, 0);
-        d = put_text(d, "MS  S ");
-        d = put_number(d, st.sustain_percent, 0);
-        d = put_text(d, "%");
-        *d = 0;
-        line_show(5, 112, line, 1, GREEN);
-    } else {
+    } else
         line_show(1, 30, "PLAY A KEY", 2, GREY);
-        line_show(2, 62, "", 1, CYAN);
-        line_show(5, 112, "", 1, GREEN);
+    d = put_text(line, knob_pages[knob_page].title);
+    *d = 0;
+    line_show(2, 56, line, 1, CYAN);
+    for (unsigned k = 0; k < 4; k += 2) {
+        d = put_knob(line, k);
+        d = put_text(d, "  ");
+        d = put_knob(d, k + 1U);
+        *d = 0;
+        line_show(3 + k / 2, 70 + k * 10, line, 2, ORANGE);
     }
-    /* the synth knobs, KNOB1..KNOB4; grey while EDIT has given the knobs to pan, reverb and chorus */
-    d = put_knob(put_text(line, "ATK"), 73U);
-    d = put_knob(put_text(d, " REL"), 72U);
-    *d = 0;
-    line_show(3, 74, line, 2, effect_knobs ? GREY : ORANGE);
-    d = put_knob(put_text(line, "CUT"), 74U);
-    d = put_knob(put_text(d, " RES"), 71U);
-    *d = 0;
-    line_show(4, 92, line, 2, effect_knobs ? GREY : ORANGE);
+    {   static const char *const modes[3] = {"ARP OFF", "ARP ON", "ARP HOLD"};
+        const unsigned mode = fm1b_arp(0);
+        line_show(5, 110, modes[mode], 1, mode ? GREEN : GREY);
+    }
 
     /* the voice's level, A H D S R, and how many voices sound */
     static const char phases[5] = {'A', 'H', 'D', 'S', 'R'};
@@ -893,7 +889,7 @@ static void screen_update(void)
 #if FM1_MIDIPLAY
     song_line(13, 214);
 #endif
-    line_show(7, 228, "SEL PRG SCL DRUM HOME CH SAVE ZERO DROPS", 1, GREY);
+    line_show(7, 228, "SEL SOUND  ALG KNOB PAGE  ARP  HOME", 1, GREY);
 }
 
 /* SELECT on the channel page: the next or previous program the bank has, from the channel's own or (while it follows the
@@ -946,7 +942,7 @@ void groove_screen_init(void)
     drum_mode = 0;
     sounding_drum = 0;
     program = 0;
-    effect_knobs = 0;
+    knob_page = 0;
     page = PAGE_PROGRAM;
     info_return = PAGE_PROGRAM;
     cursor = 0;
@@ -968,8 +964,8 @@ static void leds_update(void)
     if (page == PAGE_CHANNELS) {
         fm1b_channel_info(cursor, &info);
         leds = info.muted | info.solo << 1 | ((armed >> cursor) & 1U) << 3 | (armed != 0) << 4;
-    } else if (!effect_knobs)
-        leds = 1U << 3;                                       /* EDIT lights while the knobs are the synth's */
+    } else
+        leds = fm1b_arp(0) != 0;                              /* ARP lights while the arpeggiator is on */
 #if FM1_MIDIPLAY
     struct song_state so;
     song_state(&so);
@@ -1048,18 +1044,23 @@ void groove_screen_control(void)
             for (int next = (int)program + step; next >= 0 && next < 128; next += step)
                 if (fm1b_program(0, (unsigned)next) == 0) {
                     program = (unsigned)next;
-                    for (unsigned k = 0; k < 4; ++k)          /* a new sound starts as the bank has it */
-                        if (fm1b_synth_value(synth_controller[k]) != 64U) synth_set(synth_controller[k], 64U);
+                    synth_set(121U, 0U);                      /* a new sound starts as the bank has it */
                     break;
                 }
     }
-    if (!channels && !effect_knobs)
-        for (unsigned k = 0; k < 4; ++k) {                    /* KNOB1..KNOB4 (encoders 2..5): attack, release, cutoff, resonance */
+    if (!channels) {
+        knob_page = (knob_page + KNOB_PAGES + (unsigned)((controls.encoders[1] > 0) - (controls.encoders[1] < 0))) % KNOB_PAGES;
+        for (unsigned k = 0; k < 4; ++k) {                    /* KNOB1..KNOB4 (encoders 2..5): the page's four */
             if (!controls.encoders[2 + k])
                 continue;
-            int value = (int)fm1b_synth_value(synth_controller[k]) + controls.encoders[2 + k] * 3;
-            synth_set(synth_controller[k], (unsigned)(value < 0 ? 0 : value > 127 ? 127 : value));
+            const unsigned effect = knob_pages[knob_page].knob[k].kind == KNOB_EFFECT, controller = knob_pages[knob_page].knob[k].controller;
+            int value = (int)(effect ? effect_value(k) : fm1b_synth_value(controller)) + controls.encoders[2 + k] * knob_pages[knob_page].knob[k].click;
+            value = value < 0 ? 0 : value > 127 ? 127 : value;
+            if (!effect) synth_set(controller, (unsigned)value);
+            else if (k == 1) sf2fx_set_pan((unsigned)value);
+            else sf2fx_set(k == 2 ? (unsigned)value : sf2fx_reverb(), k == 3 ? (unsigned)value : sf2fx_chorus());
         }
+    }
     if (channels) {
         int moved = (int)cursor + controls.encoders[2];
         cursor = (unsigned)(moved < 0 ? 0 : moved > (int)FM1B_CHANNELS - 1 ? (int)FM1B_CHANNELS - 1 : moved);
@@ -1072,32 +1073,19 @@ void groove_screen_control(void)
             sf2player_channel_control(cursor, 7U, (unsigned)(volume < 0 ? 0 : volume > 127 ? 127 : volume));
         }
     }
-    for (unsigned which = 4; which <= 5; ++which) {
-        if (!controls.encoders[which] || (!channels && !effect_knobs))
+    for (unsigned which = 4; channels && which <= 5; ++which) {   /* the channel page: KNOB3 and KNOB4 its sends, KNOB2 its pan */
+        if (!controls.encoders[which])
             continue;
         struct fm1b_channel info;
-        if (channels)
-            fm1b_channel_info(cursor, &info);
-        int level = channels ? (int)(which == 4 ? info.reverb : info.chorus) : (int)(which == 4 ? sf2fx_reverb() : sf2fx_chorus());
-        level += controls.encoders[which] * 4;
-        level = level < 0 ? 0 : level > 127 ? 127 : level;
-        if (channels)
-            sf2player_channel_control(cursor, which == 4 ? 91U : 93U, (unsigned)level);
-        else if (which == 4)
-            sf2fx_set((unsigned)level, sf2fx_chorus());
-        else
-            sf2fx_set(sf2fx_reverb(), (unsigned)level);
+        fm1b_channel_info(cursor, &info);
+        int level = (int)(which == 4 ? info.reverb : info.chorus) + controls.encoders[which] * 4;
+        sf2player_channel_control(cursor, which == 4 ? 91U : 93U, (unsigned)(level < 0 ? 0 : level > 127 ? 127 : level));
     }
-    if (controls.encoders[3] && (channels || effect_knobs)) {                               /* KNOB2: pan, for everything or for the selected channel */
+    if (channels && controls.encoders[3]) {
         struct fm1b_channel info;
-        if (channels)
-            fm1b_channel_info(cursor, &info);
-        int pan = (channels ? (int)info.pan : (int)sf2fx_pan()) + controls.encoders[3] * 4;
-        pan = pan < 0 ? 0 : pan > 127 ? 127 : pan;
-        if (channels)
-            sf2player_channel_control(cursor, 10U, (unsigned)pan);
-        else
-            sf2fx_set_pan((unsigned)pan);
+        fm1b_channel_info(cursor, &info);
+        int pan = (int)info.pan + controls.encoders[3] * 4;
+        sf2player_channel_control(cursor, 10U, (unsigned)(pan < 0 ? 0 : pan > 127 ? 127 : pan));
     }
     uint32_t pressed = controls.buttons & ~previous_buttons;
     previous_buttons = controls.buttons;
@@ -1108,8 +1096,10 @@ void groove_screen_control(void)
         channels = page == PAGE_CHANNELS;
         page_clear();
     }
-    if (page == PAGE_PROGRAM && (pressed & (1U << BUTTON_EDIT)))   /* EDIT on the program page: the knobs' other set */
-        effect_knobs ^= 1U;
+    if (page == PAGE_PROGRAM && (pressed & (1U << BUTTON_EDIT)))   /* EDIT on the program page: the knobs' next page */
+        knob_page = (knob_page + 1U) % KNOB_PAGES;
+    if (page == PAGE_PROGRAM && (pressed & (1U << BUTTON_ARP)))    /* ARP on the program page: off, on, hold */
+        synth_set(25U, fm1b_arp(0) == 0U ? 64U : fm1b_arp(0) == 1U ? 127U : 0U);
     if (pressed & (1U << BUTTON_SAVE))                        /* SAVE: count the dropped notes from zero */
         fm1b_drops_reset();
     if (pressed & (1U << BUTTON_REC)) {                       /* REC: the info page, and back */

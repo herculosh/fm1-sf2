@@ -1,4 +1,31 @@
 /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
+#ifndef FM1_NO_MP3
+#define FM1_NO_MP3 1
+#endif
+#if FM1_NO_MP3
+#include "mp3_sound.h"
+#endif
+#if FM1_NO_MP3
+/* This branch leaves the MP3 decoder out: its room went to the synth knobs and the arpeggiator. A lossless bank (plain BFP8, or packed with every
+ * sound lossless) plays as before; a sound that is MP3 fails here and stays silent. */
+#include <string.h>
+void mp3_sound_begin(struct mp3_sound_job *job, const struct mp3_stream *stream, uint32_t byte_offset, uint32_t discard, uint32_t frames, uint8_t *out)
+{
+    (void)byte_offset; (void)discard;
+    job->stream = stream;
+    job->frames = frames;
+    job->out = out;
+    job->taken = job->groups = job->carried = 0;
+    job->done = 0;
+    job->error = 1;
+}
+uint32_t mp3_sound_step(struct mp3_sound_job *job, uint32_t max_frames) { (void)max_frames; job->error = 1; return 0; }
+uint32_t mp3_sound_loop_crossfade(uint8_t *bfp, uint32_t frames, uint32_t loop_start, uint32_t loop_end, uint32_t xfade)
+{
+    (void)bfp; (void)frames; (void)loop_start; (void)loop_end; (void)xfade;
+    return 0;
+}
+#else
 /* See mp3_sound.h. minimp3 (CC0) is compiled in here, scalar only. Nothing big is on the stack (the FM-1's task stacks are a few KB; with minimp3's
  * 16 KB scratch and the buffers below there, every note that decoded restarted the FM-1, 2026-11-08): minimp3's scratch and the buffers here are static,
  * so one task decodes (the control task, fm1b_cache_service). */
@@ -144,3 +171,4 @@ uint32_t mp3_sound_loop_crossfade(uint8_t *bfp, uint32_t frames, uint32_t loop_s
     }
     return first;
 }
+#endif

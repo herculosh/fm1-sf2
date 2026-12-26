@@ -129,6 +129,9 @@ void fm1b_channel_control(unsigned channel, unsigned controller, unsigned value)
  * bank has it. The same controllers over MIDI set one channel. fm1b_synth_value: where the panel's knob stands. */
 void fm1b_synth(unsigned controller, unsigned value);
 unsigned fm1b_synth_value(unsigned controller);
+/* The arpeggiator (controllers 25..29): what its settings mean now. 0 mode (0 off, 1 on, 2 hold), 1 pattern (up, down, up and down, random,
+ * chord), 2 BPM, 3 steps a beat (1, 2, 3, 4, 6, 8), 4 octaves. */
+unsigned fm1b_arp(unsigned which);
 /* The voices that may sound at once, 1..FM1B_VOICES (the default). Lowering it fades the oldest out in about 5 ms; a note over
  * it fades the oldest out. Audio interrupt only, like the render. */
 void fm1b_voice_limit(unsigned limit);
