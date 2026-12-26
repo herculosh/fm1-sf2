@@ -18,6 +18,11 @@
 #include "sf2_upload.h"
 #include "sf2fx.h"
 #include "sf2out.h"
+/* 1: the info page's measurements (audio interrupt, live cache, the split between the cores, with ARP and SEQ to change it). Left out by default:
+ * the image is at the layout's limit, and the synth knobs took the room. */
+#ifndef FM1_DIAGNOSTICS
+#define FM1_DIAGNOSTICS 0
+#endif
 #if FM1_CLOCK_SWITCH
 #include "sf2clock.h"
 #endif
@@ -528,6 +533,7 @@ static void info_update(void)
         line_show(16, 80, line, 1, sf2clock_raised() ? ORANGE : clock_tried && clock_status ? ORANGE : GREY);   /* (y 80: free; the upload line takes 184-198) */
     }
 #endif
+#if FM1_DIAGNOSTICS
     {   /* "B123 SHORT 0 OVR 0": the audio interrupt's own count since the last EDIT of the blocks it skipped (an interval too short or too long) or
          * could not finish in time: the glitches themselves. Row 17, y 24: between the title and the firmware lines. */
         struct fm1_audio_stats a;
@@ -539,6 +545,7 @@ static void info_update(void)
         *d = 0;
         line_show(17, 24, line, 1, shorts || overruns ? ORANGE : GREY);
     }
+#endif
     upload_line();
 #if FM1_MIDIPLAY
     song_line(13, 206);
@@ -547,7 +554,7 @@ static void info_update(void)
     d = put_text(d, " KB FOR A SONG");
     *d = 0;
     line_show(14, 217, line, 1, GREY);
-#elif FM1B_PACKED
+#elif FM1B_PACKED && FM1_DIAGNOSTICS
     {   /* "CACHE H1234 M56 E7 F0 L0 P3 W0": hits, misses, sounds dropped, no room, notes lost, pins now, waiting now;
          * "MP3 5678 FR 1234 US/FR CYC 4 MAX 37 MS": frames decoded, ms in the service per frame (as us), the control cycle. FM1_TEST.md. */
         struct fm1b_cache_stats cs;
@@ -574,7 +581,7 @@ static void info_update(void)
         line_show(14, 217, wide, 1, GREY);
     }
 #endif
-#if FM1B_SPLIT
+#if FM1B_SPLIT && FM1_DIAGNOSTICS
     {   /* "SPLIT 50% V51% L0 H1 W27 J559": the share of the voices' cost for CPU1 (OFF: 0; NO CPU1: it is not up), its share of the voices
          * so far, the blocks it did not finish in time, and per split block in us the handshake, CPU0's wait for CPU1 and CPU1's job;
          * with -SplitCheck " CHK 1234/0": the blocks checked / that differed. ARP: on or off, SEQ: the share 30 to 70 %. */
@@ -1127,7 +1134,7 @@ void groove_screen_control(void)
     if (page == PAGE_INFO && (pressed & (1U << BUTTON_ARP)))      /* ARP on the info page: the voices' samples from the flash or the SRAM probe */
         fm1b_probe_set(!fm1b_probe());
 #endif
-#if FM1B_SPLIT
+#if FM1B_SPLIT && FM1_DIAGNOSTICS
     {   /* ARP on the info page: the split on and off (back to the share it had); SEQ: the share 30, 40 .. 70 % */
         static uint8_t split_kept = 50;
         if (page == PAGE_INFO && (pressed & (1U << BUTTON_ARP))) {
