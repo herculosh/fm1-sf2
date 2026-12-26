@@ -125,6 +125,10 @@ unsigned fm1b_has_program(unsigned program_bank, unsigned program);
  * 127 and 127 is unity), 64 (sustain pedal), 120 (all sound off), 121 (reset the levels, bend, wheel and pedal) and 123
  * (all notes off), 91 and 93 (the reverb and chorus sends, FM1B_REVERB_SEND and FM1B_CHORUS_SEND until set). */
 void fm1b_channel_control(unsigned channel, unsigned controller, unsigned value);
+/* The synth knobs from the panel, for every channel: controller 73 attack, 72 release, 74 cutoff, 71 resonance; 64 leaves the sound as the
+ * bank has it. The same controllers over MIDI set one channel. fm1b_synth_value: where the panel's knob stands. */
+void fm1b_synth(unsigned controller, unsigned value);
+unsigned fm1b_synth_value(unsigned controller);
 /* The voices that may sound at once, 1..FM1B_VOICES (the default). Lowering it fades the oldest out in about 5 ms; a note over
  * it fades the oldest out. Audio interrupt only, like the render. */
 void fm1b_voice_limit(unsigned limit);

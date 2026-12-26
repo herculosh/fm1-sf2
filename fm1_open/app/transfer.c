@@ -403,6 +403,10 @@ void fm1_app_midi_received(unsigned source, const uint8_t *message, size_t bytes
         case 32:  bank_lsb[channel] = (uint8_t)value; break;
         case 91:                                               /* reverb and chorus sends: per channel (the knobs set the master levels) */
         case 93:
+        case 71:                                               /* the synth knobs: resonance, release, attack, cutoff (fm1b.c) */
+        case 72:
+        case 73:
+        case 74:
         case 1:                                                /* modulation wheel, sustain pedal, bend range (RPN): per channel */
         case 64:
         case 6:

@@ -66,6 +66,8 @@ struct voice {
     int16_t fc, fc_env, fc_lfo;
     int32_t fc_now;                            /* the cutoff the coefficients are for, cents */
     uint32_t inv2q, fgain;
+    int16_t q;                                 /* the zone's own resonance, cB: the channel's knob adds to it */
+    uint16_t release_zone;                     /* the zone's own release factor: the channel's knob stretches it */
     /* How a cutoff that holds still runs (FILTER_*): in 64 bits, or in 32 bits with q0 (b0 in Q(13 + qk)), q1, q2 (a1, a2 in Q13)
      * on the signal over 2^qs (as the voice's level allows: 13 bits for its loudest). qerr: the remainder of the output's shift,
      * carried to the next frame. */
@@ -167,6 +169,11 @@ static uint16_t channel_rpn[CHANNEL_SLOTS];
 static uint8_t channel_reverb[CHANNEL_SLOTS], channel_chorus[CHANNEL_SLOTS];
 /* Pan (MIDI CC 10; the panel's channel page), 0..127, 64 the centre: it moves the zones' own pan, as an SF2 player does. */
 static uint8_t channel_pan[CHANNEL_SLOTS];
+/* The synth knobs, per channel: offsets -64..63 to what the zone says, 0 leaves the sound as the bank has it. Attack (CC 73), release
+ * (CC 72), cutoff (CC 74) and resonance (CC 71), the controllers XG and General MIDI 2 use. */
+enum { SYNTH_ATTACK, SYNTH_RELEASE, SYNTH_CUTOFF, SYNTH_RESONANCE, SYNTH_KNOBS };
+static int8_t channel_synth[CHANNEL_SLOTS][SYNTH_KNOBS];
+enum { CUTOFF_CENTS = 100, RESONANCE_CB = 4, RESONANCE_MAX = 360, RELEASE_CENTS = 94, ATTACK_CENTS = 100 };   /* per step of a knob */
 /* Mute and solo, set by the panel (fm1b_channel_mute, fm1b_channel_solo): a bit per channel, and the soloed channel or -1.
  * channel_gate is each channel's fade, Q14, moved once a block towards 0 while the channel is silent and back to SCALE_ONE;
  * at SCALE_ONE it is not applied at all. The panel's own slot is never silenced. */
@@ -215,6 +222,7 @@ static void channels_reset(void)
         channel_reverb[c] = FM1B_REVERB_SEND;
         channel_chorus[c] = FM1B_CHORUS_SEND;
         channel_pan[c] = 64;
+        memset(channel_synth[c], 0, sizeof channel_synth[c]);
         channel_gate[c] = SCALE_ONE;
     }
     mute_mask = 0;
@@ -929,7 +937,8 @@ static FM1_DSP_CODE int32_t sin_q30(int32_t x)
  * low cutoffs. */
 static inline __attribute__((always_inline)) int32_t filter_cents(const struct voice *v)
 {
-    int32_t fc = v->fc + (int32_t)(((int64_t)v->menv * v->fc_env) >> 24) + ((v->lfo_m * v->fc_lfo) >> 15);
+    int32_t fc = v->fc + (int32_t)(((int64_t)v->menv * v->fc_env) >> 24) + ((v->lfo_m * v->fc_lfo) >> 15)
+               + (v->drum ? 0 : channel_synth[v->channel][SYNTH_CUTOFF] * CUTOFF_CENTS);
     return fc < 1500 ? 1500 : fc > 13500 ? 13500 : fc;
 }
 static FM1_DSP_CODE void filter_coefs_at(const struct voice *v, uint32_t turn, int32_t *b0, int32_t *a1, int32_t *a2)
@@ -1053,6 +1062,58 @@ static FM1_DSP_CODE __attribute__((noinline)) void filter_run(struct voice *v, i
     v->fmode = fast ? FILTER_32 : FILTER_SLOW;
     if (fast)
         v->qerr = 0;
+}
+/* The resonance: the zone's plus the channel's knob, 0..RESONANCE_MAX cB (a zone may have more of its own). */
+static FM1_DSP_CODE void filter_resonance(struct voice *v)
+{
+    int32_t q = v->q, knob = v->drum ? 0 : channel_synth[v->channel][SYNTH_RESONANCE] * RESONANCE_CB;
+    if (knob > 0 && q < RESONANCE_MAX)
+        q = q + knob > RESONANCE_MAX ? RESONANCE_MAX : q + knob;
+    else if (knob < 0)
+        q = q + knob < 0 ? 0 : q + knob;
+    /* Q in cB is the resonance's height (dB times 10); minus 3.01 dB, so that 0 is flat (Q = 0.707) */
+    int32_t q_cents = (q * 1993 + 50) / 100 - 600;             /* Q as cents of amplitude: 19.93 a cB */
+    uint32_t q_lin = cents_factor(q_cents);                   /* Q16 */
+    v->inv2q = (uint32_t)((1ULL << 31) / q_lin);              /* 1 / (2 Q), Q16 */
+    v->fgain = cents_factor(-q_cents / 2);                    /* 1 / sqrt(Q) */
+    v->fc_now = -1;                                           /* the next block makes new coefficients and glides to them */
+}
+/* A voice whose zone has no filter gets one, wide open, as soon as a knob asks for it. */
+static FM1_DSP_CODE void filter_wanted(struct voice *v)
+{
+    const int8_t *knob = channel_synth[v->channel];
+    if (v->filtered || v->drum || (knob[SYNTH_CUTOFF] >= 0 && knob[SYNTH_RESONANCE] <= 0))
+        return;
+    v->filtered = 2;
+    v->fc = 13500;
+    filter_resonance(v);
+}
+/* The release stretched by the channel's knob: the factor to the power 1 / s for a release s times as long. */
+static FM1_DSP_CODE void release_scale(struct voice *v)
+{
+    int32_t knob = channel_synth[v->channel][SYNTH_RELEASE];
+    if (v->cut)
+        return;                                               /* fading out for room: keeps its own */
+    v->release = v->release_zone;
+    if (knob && !v->drum && v->release_zone) {
+        uint32_t f = exp2neg_q16(scale_tc(neglog2_q24(v->release_zone), -knob * RELEASE_CENTS));
+        v->release = (uint16_t)(f > 65534U ? 65534U : f ? f : 1U);
+    }
+}
+static FM1_DSP_CODE void synth_apply(unsigned channel, unsigned knob, unsigned value)
+{
+    channel_synth[channel][knob] = (int8_t)((int)value - 64);
+    for (unsigned i = 0; i < FM1B_VOICES; ++i) {
+        struct voice *v = &voices[i];
+        if (!v->active || v->channel != channel || v->drum)
+            continue;
+        if (knob == SYNTH_RELEASE)
+            release_scale(v);
+        if (knob == SYNTH_RESONANCE && v->filtered)
+            filter_resonance(v);
+        if (knob == SYNTH_RESONANCE || knob == SYNTH_CUTOFF)
+            filter_wanted(v);
+    }
 }
 static FM1_DSP_CODE void channel_retune(unsigned channel)
 {
@@ -1312,11 +1373,8 @@ static FM1_DSP_CODE __attribute__((noinline)) void zone_start(const void *owner,
         if (fc < 13500 || fc_env < 0 || fc_lfo) {             /* a cutoff that can come down: the filter runs */
             v->filtered = 2;
             v->fc = (int16_t)fc; v->fc_env = (int16_t)fc_env; v->fc_lfo = (int16_t)fc_lfo;
-            /* Q in cB is the resonance's height (dB times 10); minus 3.01 dB, so that 0 is flat (Q = 0.707) */
-            int32_t q_cents = (q * 1993 + 50) / 100 - 600;     /* Q as cents of amplitude: 19.93 a cB */
-            uint32_t q_lin = cents_factor(q_cents);           /* Q16 */
-            v->inv2q = (uint32_t)((1ULL << 31) / q_lin);      /* 1 / (2 Q), Q16 */
-            v->fgain = cents_factor(-q_cents / 2);            /* 1 / sqrt(Q) */
+            v->q = (int16_t)q;
+            filter_resonance(v);
         }
         if (fc_env || menv_pitch) {                           /* the modulation envelope: delay, attack, hold, decay, sustain, release */
             uint32_t steps;
@@ -1352,6 +1410,11 @@ static FM1_DSP_CODE __attribute__((noinline)) void zone_start(const void *owner,
     }
     /* envelope: the attack starts from silence; a step is ENV_STEP frames */
     uint32_t attack_steps = (rd16(env) * (uint32_t)ENV_STEPS_PER_S1000 + 500U) / 1000U, hold_steps = (rd16(env + 2) * (uint32_t)ENV_STEPS_PER_S1000 + 500U) / 1000U;
+    int32_t attack_knob = drum ? 0 : channel_synth[channel][SYNTH_ATTACK];
+    if (attack_knob > 0 && attack_steps < ENV_STEPS_PER_S1000 / 50U)   /* a knob turned up counts from 20 ms: a click has no length to stretch */
+        attack_steps = attack_steps + ENV_STEPS_PER_S1000 / 50U * (uint32_t)(attack_knob > 8 ? 8 : attack_knob) / 8U;
+    if (attack_knob)
+        attack_steps = scale_tc(attack_steps, attack_knob * ATTACK_CENTS * (attack_knob > 0 ? 5 : 4) / 4);
     attack_steps = attack_steps ? attack_steps : 1U;
     v->attack_inc = ENV_ONE / attack_steps;
     if (key_hold)                                             /* SF2: the time times 2^((60 - key) * k / 1200) */
@@ -1363,7 +1426,9 @@ static FM1_DSP_CODE __attribute__((noinline)) void zone_start(const void *owner,
         v->decay = (uint16_t)(f > 65535U ? 65535U : f ? f : 1U);
     }
     v->sustain = rd16(env + 6) << 8;
-    v->release = (uint16_t)rd16(env + 8);
+    v->release_zone = (uint16_t)rd16(env + 8);
+    release_scale(v);
+    filter_wanted(v);
     v->fixed = (uint8_t)(rd16(env + 10) & 1U);
     v->phase = ATTACK;
     if (shown < 0)
@@ -1428,6 +1493,12 @@ void fm1b_channel_control(unsigned channel, unsigned controller, unsigned value)
 {
     if (channel < FM1B_CHANNELS)
         queue_event(EVENT_CONTROL, NULL, channel, controller, value, 0, 0);
+}
+void fm1b_synth(unsigned controller, unsigned value) { queue_event(EVENT_CONTROL, NULL, PANEL_CHANNEL, controller, value, 0, 0); }
+unsigned fm1b_synth_value(unsigned controller)
+{
+    static const uint8_t knob[4] = {SYNTH_RESONANCE, SYNTH_RELEASE, SYNTH_ATTACK, SYNTH_CUTOFF};
+    return controller >= 71U && controller <= 74U ? (unsigned)(channel_synth[PANEL_CHANNEL][knob[controller - 71U]] + 64) : 64U;
 }
 void fm1b_channel_bend(unsigned channel, unsigned value)
 {
@@ -1527,6 +1598,12 @@ static FM1_DSP_CODE void control_apply(unsigned channel, unsigned controller, un
         if (!value)
             channel_retune(channel);                          /* back to the note's own pitch (and the bend) */
         break;
+    case 71: case 72: case 73: case 74: {                     /* resonance, release, attack, cutoff: the panel's go to every channel */
+        static const uint8_t knob[4] = {SYNTH_RESONANCE, SYNTH_RELEASE, SYNTH_ATTACK, SYNTH_CUTOFF};
+        for (unsigned c = channel == PANEL_CHANNEL ? 0 : channel; c <= channel; ++c)
+            synth_apply(c, knob[controller - 71U], value);
+        break;
+    }
     case 91:                                                  /* reverb send */
         channel_reverb[channel] = (uint8_t)value;
         break;
@@ -1573,6 +1650,8 @@ static FM1_DSP_CODE void control_apply(unsigned channel, unsigned controller, un
         channel_rescale(channel);
         channel_pan[channel] = 64;
         channel_repan(channel);
+        for (unsigned k = 0; k < SYNTH_KNOBS; ++k)
+            synth_apply(channel, k, 64);
         channel_bend[channel] = 0;
         channel_mod[channel] = 0;
         channel_pedal[channel] = 0;
